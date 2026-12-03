@@ -4,6 +4,8 @@
  *   GET  /backup/state.tgz     → 200 chunked <the whole state store>  → reboot
  *   POST /backup/<name>.tgz    → 200 {"ok":true,…}                    → reboot
  *   PUT  /backup/<name>.tgz    → same, for `curl -T`
+ *   (.tar for each where the build writes plain storage files; a restore
+ *   accepts either form of archive)
  *   GET  /backup/cancel        → 200 {"ok":true} (restore mode only) → reboot
  *   anything else              → the operation's own page
  *
@@ -33,6 +35,7 @@
 #include "safe_mode.h"
 
 #include "spangap.h"
+#include "mem.h"
 #include "targz.h"
 #include "web.h"
 #include "auth.h"
@@ -61,6 +64,16 @@ constexpr int SAFE_DEADLINE_S = 600;
  * noise, small enough that one flash write window doesn't stall the network
  * task feeding us. */
 constexpr size_t IO_CHUNK = 16384;
+
+/* The backup's form follows the storage files': a .tgz where the deflate state
+ * fits, a plain .tar where it does not. A restore takes either. */
+#if CONFIG_SPANGAP_STORAGE_GZIP
+constexpr bool BACKUP_GZIP = true;
+#define BACKUP_EXT ".tgz"
+#else
+constexpr bool BACKUP_GZIP = false;
+#define BACKUP_EXT ".tar"
+#endif
 
 /* Each flash program disables the PSRAM cache; writing a whole 32 KB inflate
  * run in one go holds every PSRAM-stack task off for the duration. Break it up
@@ -132,7 +145,7 @@ bool authorized(const char* hdr, int hlen) {
 
 /* ---- the filename is the manifest ---- */
 /*
- *   <fw stub>_<host>_<yyyymmddhhmmss>_<used>kB.tgz
+ *   <fw stub>_<host>_<yyyymmddhhmmss>_<used>kB.tgz   (.tar without gzip)
  *
  * Only the first field is ever machine-read, and only on the way back in. The
  * rest exist for the human reading a directory listing.
@@ -162,8 +175,7 @@ uint32_t stateUsedKb() {
     struct Sum {
         static uint64_t walk(const std::string& dir, int depth) {
             if (depth > WALK_MAX_DEPTH) return 0;
-            auto* list = (fs_listing_t*)heap_caps_malloc(
-                WALK_MAX_ENTRIES * sizeof(fs_listing_t), MALLOC_CAP_SPIRAM);
+            auto* list = (fs_listing_t*)gp_alloc(WALK_MAX_ENTRIES * sizeof(fs_listing_t));
             if (!list) return 0;
             int n = fs_listdir(dir.c_str(), list, WALK_MAX_ENTRIES);
             uint64_t sum = 0;
@@ -200,7 +212,7 @@ std::string backupFilename() {
     }
 
     char name[128];
-    snprintf(name, sizeof(name), "%s_%s_%s_%ukB.tgz",
+    snprintf(name, sizeof(name), "%s_%s_%s_%ukB" BACKUP_EXT,
              CONFIG_SPANGAP_FW_STUB, host, stamp, (unsigned)stateUsedKb());
     return name;
 }
@@ -350,10 +362,10 @@ std::string backupPage() {
         "<script>"
         "(async()=>{"
         "let r;"
-        "try{r=await fetch('/backup/state.tgz',{cache:'no-store'})}"
+        "try{r=await fetch('/backup/state" BACKUP_EXT "',{cache:'no-store'})}"
         "catch(e){return say('Could not reach the device.','err')}"
         "if(!r.ok)return say('The device refused the backup ('+r.status+').','err');"
-        "let name='backup.tgz';"
+        "let name='backup" BACKUP_EXT "';"
         "const m=/filename=\"([^\"]+)\"/.exec(r.headers.get('content-disposition')||'');"
         "if(m)name=m[1];"
         "let b;"
@@ -382,8 +394,8 @@ std::string restorePage() {
     return page("Restore system",
         "<h1>Restore system</h1>"
         "<p id=msg>Select or drop file to upload</p>"
-        "<div id=drop>Drop a <code>.tgz</code> here, or "
-        "<input type=file id=f accept='.tgz,application/gzip'></div>"
+        "<div id=drop>Drop a <code>.tgz</code> or <code>.tar</code> backup here, or "
+        "<input type=file id=f accept='.tgz,.tar,application/gzip,application/x-tar'></div>"
         "<p id=note></p>"
         "<div class=acts>"
         "<button id=go class=danger hidden onclick=send()>DELETE state and "
@@ -416,8 +428,15 @@ std::string restorePage() {
          * place in this design where the truncation can be caught while it is
          * still free. If the browser has no DecompressionStream we proceed —
          * the device's own footer check still backstops it, just later and at
-         * the price the format already exacted. */
+         * the price the format already exacted. A plain tar has nothing to
+         * inflate: it is whole when it is a whole number of 512-byte blocks
+         * ending in the two zero blocks that close every tar. */
         "async function verify(file){"
+        "const h=new Uint8Array(await file.slice(0,2).arrayBuffer());"
+        "if(h[0]!==0x1f||h[1]!==0x8b){"
+        "if(file.size<1024||file.size%512)return false;"
+        "const t=new Uint8Array(await file.slice(file.size-1024).arrayBuffer());"
+        "return t.every(b=>b===0)}"
         "if(!('DecompressionStream' in window))return true;"
         "try{const rd=file.stream().pipeThrough(new DecompressionStream('gzip')).getReader();"
         "let n=0;for(;;){const c=await rd.read();if(c.done)break;n+=c.value.length}"
@@ -429,15 +448,15 @@ std::string restorePage() {
         "touched yet.');"
         "note('');"
         "if(!await verify(file)){"
-        "say('That archive is damaged \\u2014 it does not inflate cleanly.','err');"
+        "say('That archive is damaged \\u2014 it is incomplete or does not inflate cleanly.','err');"
         "note('Nothing on the device was touched. Take a fresh backup, or try "
         "another archive.');"
         "d.style.display='';$('go').hidden=false;$('cancel').hidden=false;return}"
         "say('Restoring '+file.name+' \\u2014 this takes a few seconds.');"
         "note('Do not power the device off.');"
-        "let j;"
+        "let j,st;"
         "try{const r=await fetch('/backup/'+encodeURIComponent(file.name),"
-        "{method:'POST',body:file});j=await r.json()}"
+        "{method:'POST',body:file});st=r.status;j=await r.json()}"
         /* Both failure paths hand back too: the device reboots whatever the
          * outcome, so a page that only reloads on success sits there for ever
          * over a device that has long since come back. */
@@ -445,8 +464,11 @@ std::string restorePage() {
         "note('The device will come back from factory defaults \\u2014 nothing "
         "of the old state survived, and nothing of the archive did either.');"
         "return handBack()}"
+        /* Only a 500 comes after the store was emptied; every other refusal
+         * is made before anything is touched. */
         "if(!j.ok){say('Restore failed: '+j.error+'.','err');"
-        "note('The device is restarting from factory defaults.');"
+        "note(st===500?'The device is restarting from factory defaults.'"
+        ":'Nothing on the device was touched; it is restarting into normal operation.');"
         "return handBack()}"
         "say('Restored '+j.entries+' entries \\u2014 '+Math.round(j.bytes/1024)+' kB.');"
         /* The hostname came out of the archive, so a restore from another
@@ -508,7 +530,7 @@ char* safeModePage(bool authed, size_t* outLen) {
             default:                      html = loginPage();   break;
         }
     }
-    char* out = (char*)heap_caps_malloc(html.size(), MALLOC_CAP_SPIRAM);
+    char* out = (char*)gp_alloc(html.size());
     if (!out) return nullptr;
     memcpy(out, html.data(), html.size());
     if (outLen) *outLen = html.size();
@@ -562,8 +584,7 @@ bool walkInto(targz_writer_t* w, const std::string& abs, const std::string& rel,
         warn("backup: depth cap reached at %s\n", abs.c_str());
         return true;
     }
-    auto* list = (fs_listing_t*)heap_caps_malloc(
-        WALK_MAX_ENTRIES * sizeof(fs_listing_t), MALLOC_CAP_SPIRAM);
+    auto* list = (fs_listing_t*)gp_alloc(WALK_MAX_ENTRIES * sizeof(fs_listing_t));
     if (!list) return false;
     int n = fs_listdir(abs.c_str(), list, WALK_MAX_ENTRIES);
     if (n >= WALK_MAX_ENTRIES)
@@ -610,22 +631,23 @@ void handleBackup(int h) {
     char resp[320];
     int n = snprintf(resp, sizeof(resp),
         "HTTP/1.1 200 OK\r\n"
-        "Content-Type: application/gzip\r\n"
+        "Content-Type: %s\r\n"
         "Content-Disposition: attachment; filename=\"%s\"\r\n"
         "Transfer-Encoding: chunked\r\n"
         "Cache-Control: no-store\r\n"
-        "Connection: close\r\n\r\n", name.c_str());
+        "Connection: close\r\n\r\n",
+        BACKUP_GZIP ? "application/gzip" : "application/x-tar", name.c_str());
     if (!sendAll(h, resp, (size_t)n)) { itsDisconnect(h); return; }
 
     sink_ctx_t sink = { h, 0 };
-    uint8_t* io = (uint8_t*)heap_caps_malloc(IO_CHUNK, MALLOC_CAP_SPIRAM);
-    targz_writer_t* w = io ? targzWriterOpen(chunkSink, &sink) : nullptr;
+    uint8_t* io = (uint8_t*)gp_alloc(IO_CHUNK);
+    targz_writer_t* w = io ? targzWriterOpen(chunkSink, &sink, BACKUP_GZIP) : nullptr;
     if (!w) {
         /* Headers are already out, so there is no status left to send. Drop the
          * connection without the terminating chunk: the client sees exactly
          * what it should — an incomplete download. */
         heap_caps_free(io);
-        err("backup: could not allocate the compressor\n");
+        err("backup: could not allocate the archive writer\n");
         itsDisconnect(h);
         rebootSoon(500);
         return;
@@ -830,6 +852,8 @@ void handleRestore(int h, const char* hdr, int hlen, const char* path) {
         warn("restore: '%s' is a %s archive, this is %s — refusing\n",
              name, theirs.c_str(), CONFIG_SPANGAP_FW_STUB);
         bail(h, 409, "archive is from a different firmware");
+        rebootSoon(500);
+        return;
     }
 
     body_reader_t b = {};
@@ -845,38 +869,54 @@ void handleRestore(int h, const char* hdr, int hlen, const char* path) {
     webHeaderField(hdr, hdrEnd, "Content-Length",    cl, sizeof(cl));
     b.chunked = strcasestr(te, "chunked") != nullptr;
     /* Content-Length is an early sanity check, not the truncation detector —
-     * that is the gzip footer, checked after the last byte is written. */
+     * that is the gzip footer (a plain tar: its end-of-archive blocks),
+     * checked after the last byte is written. */
     b.remain  = b.chunked ? 0 : strtoull(cl, nullptr, 10);
     b.expect  = b.remain;
-    if (!b.chunked && b.remain == 0) bail(h, 411, "no body");
+    if (!b.chunked && b.remain == 0) { bail(h, 411, "no body"); rebootSoon(500); return; }
     info("restore: %s, %llu B declared\n", name,
          (unsigned long long)b.expect);
 
-    /* Peek the gzip magic BEFORE the point of no return, so an operator who
-     * uploaded the wrong file still has their device. */
-    uint8_t first[2] = {};
+    /* Recognise the archive BEFORE the point of no return, so an operator who
+     * uploaded the wrong file still has their device: the gzip magic, or else
+     * a first block that is a tar header with a valid checksum. */
+    uint8_t first[512] = {};
     size_t have = 0;
-    while (have < sizeof(first)) {
-        size_t n = bodyRead(b, first + have, sizeof(first) - have);
-        if (!n) break;
-        have += n;
+    auto fill = [&](size_t want) {
+        while (have < want) {
+            size_t n = bodyRead(b, first + have, want - have);
+            if (!n) break;
+            have += n;
+        }
+    };
+    fill(2);
+    bool gzip = have >= 2 && first[0] == 0x1f && first[1] == 0x8b;
+    if (!gzip) {
+        fill(sizeof(first));
+        if (have < sizeof(first) || !targzIsTarHeader(first)) {
+            bail(h, 415, "not a tar or gzip archive");
+            rebootSoon(500);
+            return;
+        }
     }
-    if (have < 2 || first[0] != 0x1f || first[1] != 0x8b)
-        bail(h, 415, "not a gzip archive");
 
     /* ---- point of no return ---- */
     storageStopFlushing();
     info("restore: formatting %s\n", fsStateDir());
-    if (!fsFormatStateStore()) bail(h, 500, "could not empty the state store");
+    if (!fsFormatStateStore()) {
+        bail(h, 500, "could not empty the state store");
+        rebootSoon(500);
+        return;
+    }
     fsSetRestoreMarker(true);
 
     restore_ctx_t ctx;
     targz_reader_cb_t cb = { onDir, onFile, onData, onFileEnd };
     targz_reader_t* r = targzReaderOpen(&cb, &ctx);
-    if (!r) bail(h, 500, targzErrStr(TARGZ_ERR_MEM));
+    if (!r) { bail(h, 500, targzErrStr(TARGZ_ERR_MEM)); rebootSoon(500); return; }
 
     targz_err_t e = targzReaderFeed(r, first, have);
-    uint8_t* io = (uint8_t*)heap_caps_malloc(IO_CHUNK, MALLOC_CAP_SPIRAM);
+    uint8_t* io = (uint8_t*)gp_alloc(IO_CHUNK);
     if (!io) e = TARGZ_ERR_MEM;
     while (e == TARGZ_OK) {
         size_t n = bodyRead(b, io, IO_CHUNK);

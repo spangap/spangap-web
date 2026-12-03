@@ -14,7 +14,8 @@
  * DCEP drive whether DATA chunks carry SSN (ordered), go into the rexmit
  * buffer (reliable or partial), or fire-and-forget (unreliable+unordered).
  *
- * Rexmit buffer: whole-message pool in PSRAM (default 1 MB). On SACK gap,
+ * Rexmit buffer: whole-message pool, gp_alloc'd, its byte budget
+ * CONFIG_SPANGAP_SCTP_REXMIT_POOL (1 MB with PSRAM). On SACK gap,
  * we rebuild the exact fragment from the stored message body.
  *
  * Runs over DTLS — caller handles encrypt/decrypt.
@@ -25,6 +26,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "sdkconfig.h"
 
 /* ---- SCTP chunk types ---- */
 #define SCTP_DATA           0
@@ -70,9 +72,14 @@
 #define DC_UNRELIABLE_TIMED      0x02  /* ordered, maxPacketLifeTime */
 #define DC_UNRELIABLE_TIMED_UNO  0x82  /* unordered, maxPacketLifeTime */
 
-/* Max concurrently-active DataChannels we track state for. Leaves room for
+/* Max concurrently-active DataChannels we track state for
+   (CONFIG_SPANGAP_SCTP_MAX_CHANNELS). The default with PSRAM leaves room for
    AV + V + A (streaming triple), plus storage / log / cli / play. */
-#define DC_MAX_CHANNELS     16
+#define DC_MAX_CHANNELS     CONFIG_SPANGAP_SCTP_MAX_CHANNELS
+
+/* Largest DataChannel message accepted from the peer, and the SDP
+   a=max-message-size advertised (CONFIG_SPANGAP_SCTP_MAX_MESSAGE). */
+#define SCTP_MAX_MESSAGE    CONFIG_SPANGAP_SCTP_MAX_MESSAGE
 
 /* Streams announced in SCTP INIT-ACK (OS / MIS). Must cover the total
    number of DCs opened over the lifetime of the association, not just
@@ -84,8 +91,8 @@
 /* Rexmit pool. One slot per in-flight message (not fragment), so slot
    count has to comfortably exceed the number of messages that can be in
    flight between SACKs at typical mixed-video+audio bitrates. */
-#define SCTP_REXMIT_SLOTS        256
-#define SCTP_REXMIT_POOL_BYTES   (1 * 1024 * 1024)
+#define SCTP_REXMIT_SLOTS        CONFIG_SPANGAP_SCTP_REXMIT_SLOTS
+#define SCTP_REXMIT_POOL_BYTES   CONFIG_SPANGAP_SCTP_REXMIT_POOL
 
 /* ---- Channel info ---- */
 typedef struct {
@@ -127,11 +134,12 @@ typedef struct {
    A correct ordered-reliable receiver must deliver to the upper layer — and
    advance the SACK cumulative-ack point — in strict TSN order, holding any
    chunk that arrives past a gap until the missing TSNs fill in. Each slot
-   holds one DATA chunk's payload in PSRAM. The pool is bounded: when full we
-   drop (and leave un-acked) the chunk so the reliable peer retransmits it.
-   64 slots covers realistic reordering / loss-recovery windows for the
-   inbound (browser→device) control + data streams. */
-#define SCTP_REORDER_SLOTS 64
+   holds one DATA chunk's payload (gp_alloc'd). The pool is bounded: when full
+   we drop (and leave un-acked) the chunk so the reliable peer retransmits it.
+   The default with PSRAM, 64 slots, covers realistic reordering /
+   loss-recovery windows for the inbound (browser→device) control + data
+   streams. */
+#define SCTP_REORDER_SLOTS CONFIG_SPANGAP_SCTP_REORDER_SLOTS
 typedef struct {
     bool     used;
     uint32_t tsn;

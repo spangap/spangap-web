@@ -12,11 +12,11 @@
   >
     <template #default>
       <div ref="bodyEl" class="actmon-body" :class="{ 'actmon-body--collapsed': collapsed }">
-        <div class="actmon-graph g-c0">
+        <div class="actmon-graph g-c0" :class="{ 'g-c0--solo': oneCore }">
           <canvas ref="c0Ref" class="actmon-canvas" />
-          <div class="actmon-captions"><div class="actmon-caption">core 0</div></div>
+          <div class="actmon-captions"><div class="actmon-caption">{{ oneCore ? 'cpu' : 'core 0' }}</div></div>
         </div>
-        <div class="actmon-graph g-c1">
+        <div v-if="!oneCore" class="actmon-graph g-c1">
           <canvas ref="c1Ref" class="actmon-canvas" />
           <div class="actmon-captions"><div class="actmon-caption">core 1</div></div>
         </div>
@@ -87,6 +87,8 @@ const samples: Sample[] = []
 interface NetSample { bIn: number; bOut: number; pIn: number; pOut: number }
 const netSamples: NetSample[] = []
 
+/* A single-core chip publishes no cpu_pct.1; its one core takes both rows. */
+const oneCore = ref(false)
 const c0Ref = ref<HTMLCanvasElement>()
 const c1Ref = ref<HTMLCanvasElement>()
 const c2Ref = ref<HTMLCanvasElement>()
@@ -330,6 +332,7 @@ function tick() {
   /* Only append on a fresh heartbeat — a frozen device must not pollute the
    * graph buffers with repeated last-values (the graphs go black while frozen). */
   if (fresh) {
+    oneCore.value = device.get('sys.stats.cpu_pct.1') == null
     samples.push({
       core0: g('cpu_pct.0'), core1: g('cpu_pct.1'),
       sleep: g('SLEEP'), apbMax: g('APB_MAX'), cpuMax: g('CPU_MAX'),
@@ -400,6 +403,7 @@ watch([pwrWindow, netWindow], updateAvg)
 .actmon-graph { position: absolute; left: 0; right: 0; }
 .g-c0   { top: 0;   height: 8%; }
 .g-c1   { top: 13%; height: 8%; }
+.g-c0--solo { height: 21%; }
 .g-pwr  { top: 26%; height: 13%; }
 .g-pkt  { top: 53%; height: 17%; }
 .g-traf { top: 75%; height: 17%; }

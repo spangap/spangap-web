@@ -21,14 +21,13 @@ void webMapAddIfAbsent(const char* url, const char* files,
 /** Transform a whole file body into the response body, by file extension.
  *  Invoked on web's file worker for any GET whose path ends in a registered
  *  extension, with the file's FULL contents (already decompressed if the
- *  on-disk file was .gz). On success: allocate the output via
- *  heap_caps_malloc(..., MALLOC_CAP_SPIRAM), set *out / *outLen / *contentType
- *  (a static string, e.g. "text/html; charset=utf-8") and return true — web
- *  sends it uncompressed and heap_caps_free()s *out. Return false to fall
- *  through to serving the raw file.
+ *  on-disk file was .gz). On success: allocate the output with gp_alloc()
+ *  (mem.h), set *out / *outLen / *contentType (a static string, e.g.
+ *  "text/html; charset=utf-8") and return true — web sends it uncompressed
+ *  and gp_free()s *out. Return false to fall through to serving the raw file.
  *
  *  `path` is the request path (for sniffing/relative use). The transform runs
- *  on the file worker: it may use a chunk of stack/PSRAM but must not block on
+ *  on the file worker: it may use a chunk of stack/heap but must not block on
  *  the network or take long. Registered at init only (no locking). */
 typedef bool (*web_file_transform_t)(const char* path,
                                      const uint8_t* in, size_t inLen,
@@ -108,8 +107,8 @@ void webRegisterHandler(const char* path, web_url_handler_t cb);
  *  return value to webReadBody as `total`). Returns -1 on error. */
 int webGetHeader(int itsHandle, char* buf, int maxLen, int timeoutMs = 500);
 
-/** Read a Content-Length-bounded HTTP request body into a freshly malloc'd
- *  PSRAM buffer (NUL-terminated). `hdr` is the buffer webGetHeader filled in;
+/** Read a Content-Length-bounded HTTP request body into a freshly gp_alloc'd
+ *  buffer (NUL-terminated). `hdr` is the buffer webGetHeader filled in;
  *  `total` is its return value. Body bytes that came along with the headers
  *  in the same TCP segment are copied out of `hdr`; remainder is read via
  *  itsRecv. Returns nullptr if Content-Length is missing, zero, exceeds

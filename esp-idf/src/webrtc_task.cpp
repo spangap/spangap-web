@@ -226,10 +226,11 @@ static dc_its_map_t dcMap[DC_MAX_CHANNELS];
 /* Forward decl — dtlsSctpSend is defined further down (after DTLS setup). */
 static int dtlsSctpSend(const uint8_t* pkt, size_t len, void* ctx);
 
-/* Receive buffer for packets coming in from ITS target (PSRAM). Grown
-   lazily in webrtcDcOpen to the largest fromSize any routed port declares,
-   so each app pays only for the biggest packet it can actually forward
-   (storage 64 KB here; a full JPEG ~256 KB on seccam's live path). */
+/* Receive buffer for packets coming in from ITS target (PSRAM where there
+   is PSRAM). Grown lazily in webrtcDcOpen to the largest fromSize any routed
+   port declares, so each app pays only for the biggest packet it can actually
+   forward (storage's SPANGAP_STORAGE_DC_MSG_MAX; a full JPEG ~256 KB on
+   seccam's live path), and freed by dcMapClearAll when the session ends. */
 static uint8_t* routerRecvBuf     = nullptr;
 static size_t   routerRecvBufSize = 0;
 
@@ -267,6 +268,11 @@ static void dcMapClearAll() {
         dcMap[i].handle = -1;
         dcMap[i].streamId = 0;
     }
+    /* No channel is left to read into it; the next session's channels size it
+       afresh. */
+    gp_free(routerRecvBuf);
+    routerRecvBuf = nullptr;
+    routerRecvBufSize = 0;
 }
 
 /* Try to flush a dc's pending send. Returns true if pending cleared
@@ -369,7 +375,7 @@ static void schedulerPass() {
         verb("sched stash: stream=%u len=%u rexmitBytes=%u peerRwnd=%u\n",
              (unsigned)dcMap[pick].streamId, (unsigned)nb,
              (unsigned)sctp.rexmitBytes, (unsigned)sctp.peerRwnd);
-        uint8_t* sb = (uint8_t*)heap_caps_malloc(nb, MALLOC_CAP_SPIRAM);
+        uint8_t* sb = (uint8_t*)gp_alloc(nb);
         if (sb) {
             memcpy(sb, routerRecvBuf, nb);
             dcMap[pick].pendingBuf = sb;
@@ -673,13 +679,13 @@ static std::string generateSdpAnswer(const char* offerSdp) {
         "a=setup:passive\r\n"
         "a=mid:0\r\n"
         "a=sctp-port:%d\r\n"
-        /* 256 KB: the browser may send us messages this large; our inbound
-         * reassembly cap (WEBRTC_MAX_MESSAGE in webrtc_sctp) matches, and the
-         * 1 MB rexmit pool already covers outbound. Lets a single config patch
-         * (e.g. a large Nomad page) ride one message instead of the old 64 KB
-         * ceiling. Chrome supports 256 KB SCTP messages. */
-        "a=max-message-size:262144\r\n",
-        port, primaryIp, iceUfrag, icePwd, fingerprint, SCTP_PORT);
+        /* The browser may send us messages this large (SCTP_MAX_MESSAGE, the
+         * inbound reassembly cap in webrtc_sctp). With PSRAM that is 256 KB,
+         * so a single config patch (e.g. a large Nomad page) rides one
+         * message; Chrome supports 256 KB SCTP messages. */
+        "a=max-message-size:%u\r\n",
+        port, primaryIp, iceUfrag, icePwd, fingerprint, SCTP_PORT,
+        (unsigned)SCTP_MAX_MESSAGE);
     sdp += line;
 
     for (int i = 0; i < numIps; i++) {
@@ -791,13 +797,14 @@ static void webrtcDcOpen(sctp_assoc_t* a, int chIdx) {
     if (strcmp(taskName, "storage") == 0) dcMap[slot].priority = 512;
 
     /* Grow the shared router receive buffer to fit this port's largest
-       packet (its declared fromSize). Grow-only — a smaller DC reuses the
-       bigger buffer, and the high-water mark is bounded by the largest
-       port the firmware defines. Runs on the webrtc task, same as the
+       packet (its declared fromSize). Grow-only within a session — a
+       smaller DC reuses the bigger buffer, and the high-water mark is
+       bounded by the largest port the firmware defines; dcMapClearAll
+       frees it. Runs on the webrtc task, same as the
        router loop, so it cannot race a read in progress. */
     size_t need = itsRecvBufSize(handle);
     if (need > routerRecvBufSize) {
-        uint8_t* nb = (uint8_t*)heap_caps_realloc(routerRecvBuf, need, MALLOC_CAP_SPIRAM);
+        uint8_t* nb = (uint8_t*)gp_realloc(routerRecvBuf, need);
         if (nb) { routerRecvBuf = nb; routerRecvBufSize = need; }
         else    err("router recv buf grow to %u failed\n", (unsigned)need);
     }
@@ -1005,9 +1012,10 @@ static void handleSignalingMsg(const char* msg, size_t len) {
             itsSend(itsHandle, resp.c_str(), resp.size(), pdMS_TO_TICKS(1000));
     }
 
-    /* Fresh DTLS + SCTP for this offer. */
+    /* Fresh DTLS + SCTP for this offer. A session set up for an earlier offer
+       owns its record buffers whether or not its handshake finished. */
     dcMapClearAll();
-    if (dtlsConnected) dtlsSessionFree();
+    if (dtlsSessionActive) dtlsSessionFree();
     dtlsSessionInit();
     sctpInit(&sctp, sctpBuf, sizeof(sctpBuf), SCTP_PORT);
     sctp.onDceopen = webrtcDcOpen;
@@ -1019,6 +1027,8 @@ static void handleSignalingMsg(const char* msg, size_t len) {
 }
 
 /* ---- UDP packet handling ---- */
+
+static void dtlsReadRecord();
 
 static void handleUdpPacket(const uint8_t* buf, size_t n,
                             const struct sockaddr_in* from) {
@@ -1095,6 +1105,14 @@ static void handleUdpPacket(const uint8_t* buf, size_t n,
             mbedtls_ssl_session_reset(&dtls);
         }
     } else {
+        dtlsReadRecord();
+    }
+}
+
+/* Application data on a connected session, decrypted into a frame of its own
+ * so the handshake path above (the deepest on this task) never carries it. */
+static __attribute__((noinline)) void dtlsReadRecord() {
+    {
         uint8_t plainBuf[2048];
         int ret = mbedtls_ssl_read(&dtls, plainBuf, sizeof(plainBuf));
         verb("DTLS read: ret=%d\n", ret);
@@ -1120,8 +1138,7 @@ static void handleUdpPacket(const uint8_t* buf, size_t n,
                    ret == MBEDTLS_ERR_SSL_CONN_EOF) {
             info("DTLS closed by peer\n");
             dcMapClearAll();
-            dtlsSessionFree();
-            dtlsSessionInit();
+            dtlsSessionFree();      /* the next offer sets up a fresh one */
             sctpInit(&sctp, sctpBuf, sizeof(sctpBuf), SCTP_PORT);
             sctp.onDceopen = webrtcDcOpen;
             sctp.onDcreset = webrtcDcReset;
@@ -1167,6 +1184,30 @@ static bool webrtcQuiet() {
     return !peerKnown && !dtlsConnected && !sctp.established && itsHandle < 0;
 }
 
+/* One message off the signaling WS. Its buffer lives in this frame, not the
+ * task loop's, so the loop's frame stays small under the DTLS handshake. */
+static __attribute__((noinline)) void drainSignaling() {
+    char sigBuf[2048];
+    size_t n = 0;
+    if (webrtcWsClient) {
+        size_t wsLen = 0;
+        int op = wsReadFrame(itsHandle, (uint8_t*)sigBuf, sizeof(sigBuf) - 1, &wsLen);
+        if (op > 0 && wsLen > 0) {
+            n = wsLen;
+        } else if (op < 0) {
+            itsDisconnect(itsHandle);
+            itsHandle = -1;
+            webrtcWsClient = false;
+        }
+    } else {
+        n = itsRecv(itsHandle, sigBuf, sizeof(sigBuf) - 1, 0);
+    }
+    if (n > 0) {
+        sigBuf[n] = '\0';
+        handleSignalingMsg(sigBuf, n);
+    }
+}
+
 /* ---- Main task ---- */
 
 static void webrtcTaskFn(void*) {
@@ -1198,7 +1239,7 @@ static void webrtcTaskFn(void*) {
 
     storageSubscribeChanges("s.net.webrtc_port", ON_CHANGE {
         dcMapClearAll();
-        if (dtlsConnected) dtlsSessionFree();
+        if (dtlsSessionActive) dtlsSessionFree();
         closeUdpSocket();
         peerKnown = false;
         openUdpSocket();
@@ -1216,7 +1257,7 @@ static void webrtcTaskFn(void*) {
             openUdpSocket();
         } else {
             dcMapClearAll();
-            if (dtlsConnected) dtlsSessionFree();
+            if (dtlsSessionActive) dtlsSessionFree();
             closeUdpSocket();
             peerKnown = false;
         }
@@ -1288,30 +1329,7 @@ static void webrtcTaskFn(void*) {
            Runs after UDP drain so fresh SACKs have freed rexmit slots. */
         schedulerPass();
 
-        /* Drain signaling WS */
-        if (itsHandle >= 0) {
-            char sigBuf[2048];
-            size_t n = 0;
-            if (webrtcWsClient) {
-                uint8_t wsBuf[2048];
-                size_t wsLen = 0;
-                int op = wsReadFrame(itsHandle, wsBuf, sizeof(wsBuf), &wsLen);
-                if (op > 0 && wsLen > 0) {
-                    memcpy(sigBuf, wsBuf, wsLen);
-                    n = wsLen;
-                } else if (op < 0) {
-                    itsDisconnect(itsHandle);
-                    itsHandle = -1;
-                    webrtcWsClient = false;
-                }
-            } else {
-                n = itsRecv(itsHandle, sigBuf, sizeof(sigBuf) - 1, 0);
-            }
-            if (n > 0) {
-                sigBuf[n] = '\0';
-                handleSignalingMsg(sigBuf, n);
-            }
-        }
+        if (itsHandle >= 0) drainSignaling();
 
         if (sctp.established && millis() - udpTxDropLogMs > 2000) {
             if (udpTxDrops > 0) {
@@ -1384,8 +1402,7 @@ static void webrtcTaskFn(void*) {
              * would run forever for a viewer that's gone. */
             storageSet("sys.stats.web_actmon", 0);
             dcMapClearAll();
-            dtlsSessionFree();
-            dtlsSessionInit();
+            dtlsSessionFree();      /* the next offer sets up a fresh one */
             sctpInit(&sctp, sctpBuf, sizeof(sctpBuf), SCTP_PORT);
             sctp.onDceopen = webrtcDcOpen;
             sctp.onDcreset = webrtcDcReset;
@@ -1395,7 +1412,8 @@ static void webrtcTaskFn(void*) {
         }
 
         /* DTLS handshake retransmission timer */
-        if (!dtlsConnected && peerKnown && webrtcTimerGet(nullptr) >= 1) {
+        if (dtlsSessionActive && !dtlsConnected && peerKnown &&
+            webrtcTimerGet(nullptr) >= 1) {
             bioRecvBuf = nullptr;
             bioRecvLen = 0;
             int ret = mbedtls_ssl_handshake(&dtls);
@@ -1427,5 +1445,5 @@ void webrtcInit() {
      * WIFI_PS_MAX_MODEM through light sleep). Consumers that stream real-time
      * media hold their own NO_LIGHT_SLEEP/CPU_FREQ_MAX locks while active
      * (e.g. seccam's live/camera/audio). */
-    webrtcHandle = spawnTask(webrtcTaskFn, "webrtc", 12288, nullptr, 2, 0);
+    webrtcHandle = spawnTask(webrtcTaskFn, "webrtc", CONFIG_SPANGAP_STACK_WEBRTC, nullptr, 2, 0);
 }

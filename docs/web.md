@@ -182,7 +182,7 @@ entries and reads several net-owned keys (which it does not define — see
 
 | Key | Default | Meaning |
 |---|---|---|
-| `s.web.max_connections` | `8` | Concurrent client slots (clamped 2–16). Read once at task start. |
+| `s.web.max_connections` | `8` (`2` without PSRAM; `CONFIG_SPANGAP_WEB_MAX_CONNECTIONS`) | Concurrent client slots (clamped 2–16). Read once at task start. |
 | `s.web.https_only` | `1` | Redirect plain HTTP to HTTPS (subject to the exemptions above). |
 | `s.web.http_allowed[]` | `["/.well-known"]` | Path prefixes exempt from the HTTPS redirect. |
 | `s.web.map[]` | base mappings (above) | URL→filesystem mappings; each entry has `.url`, `.files`, `.index`, `.dav`, `.auth`. Up to 8. |

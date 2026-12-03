@@ -1,0 +1,113 @@
+menu "spangap: spangap-web"
+
+# Sizes default from spangap-core's SPANGAP_MEM_LEAN (no PSRAM): see its
+# "Memory profile" section.
+
+config SPANGAP_WEB_MAX_CONNECTIONS
+    int "Default concurrent web connections (s.web.max_connections)"
+    range 1 16
+    default 2 if SPANGAP_MEM_LEAN
+    default 8
+    help
+        Default of the s.web.max_connections setting, read once at task
+        start. The setting is clamped to 2..16 (to 1..16 when this default
+        is 1).
+
+config SPANGAP_WEB_STREAM_RX
+    int "Per-connection request stream (bytes)"
+    range 1024 65536
+    default 2048 if SPANGAP_MEM_LEAN
+    default 4096
+    help
+        ITS stream from a client connection to web: HTTP requests, and the
+        browser side of a forwarded connection.
+
+config SPANGAP_WEB_STREAM_TX
+    int "Per-connection response stream (bytes)"
+    range 2048 65536
+    default 2048 if SPANGAP_MEM_LEAN
+    default 16384
+    help
+        ITS stream from web to a client connection: responses and forwarded
+        streams.
+
+config SPANGAP_WEB_WHOLE_MAX_IN
+    int "Largest file read whole for a transform or inflate (bytes)"
+    range 8192 4194304
+    default 32768 if SPANGAP_MEM_LEAN
+    default 524288
+    help
+        A file served through an extension transform (e.g. Markdown) or
+        inflated because the client does not take gzip is read into memory
+        whole. Larger files are refused.
+
+config SPANGAP_WEB_WHOLE_MAX_OUT
+    int "Largest inflated size of such a file (bytes)"
+    range 8192 16777216
+    default 65536 if SPANGAP_MEM_LEAN
+    default 4194304
+
+config SPANGAP_SCTP_MAX_CHANNELS
+    int "Concurrent WebRTC DataChannels"
+    range 3 32
+    default 4 if SPANGAP_MEM_LEAN
+    default 16
+    help
+        The browser opens storage, log and terminal channels; the default
+        with PSRAM leaves room for streaming.
+
+config SPANGAP_SCTP_REXMIT_SLOTS
+    int "SCTP retransmit slots (messages in flight)"
+    range 16 1024
+    default 32 if SPANGAP_MEM_LEAN
+    default 256
+
+config SPANGAP_SCTP_REXMIT_POOL
+    int "SCTP retransmit pool (bytes in flight)"
+    range 8192 4194304
+    default 16384 if SPANGAP_MEM_LEAN
+    default 1048576
+    help
+        Byte budget of unacknowledged outbound messages, allocated per
+        message as sent and freed on acknowledgement.
+
+config SPANGAP_SCTP_REORDER_SLOTS
+    int "SCTP inbound reorder slots"
+    range 8 256
+    default 16 if SPANGAP_MEM_LEAN
+    default 64
+
+config SPANGAP_SCTP_MAX_MESSAGE
+    int "Largest inbound DataChannel message (bytes)"
+    range 4096 262144
+    default 16384 if SPANGAP_MEM_LEAN
+    default 262144
+    help
+        Advertised to the browser as the SDP a=max-message-size; a larger
+        message is dropped. Should equal SPANGAP_STORAGE_DC_MSG_MAX, the
+        storage link's guard, which is where the largest messages go.
+
+config SPANGAP_STACK_WEB
+    int "web task stack (bytes)"
+    default 6144 if SPANGAP_MEM_LEAN
+    default 8192
+    help
+        A safe-mode boot gives the web task 20480 bytes regardless: it runs
+        the backup's archive walk and compressor.
+
+config SPANGAP_STACK_WEB_FILE
+    int "web_file task stack (bytes)"
+    default 7168 if SPANGAP_MEM_LEAN
+    default 8192
+    help
+        The file worker runs extension transforms (Markdown via MD4C) and
+        gzip inflate inline.
+
+config SPANGAP_STACK_WEBRTC
+    int "webrtc task stack (bytes)"
+    default 8192 if SPANGAP_MEM_LEAN
+    default 12288
+    help
+        DTLS handshakes (ECDHE, ECDSA) run on this task.
+
+endmenu

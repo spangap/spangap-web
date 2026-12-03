@@ -38,8 +38,8 @@
 #include "safe_mode.h"   /* the recovery boot's page + its one gated endpoint */
 
 #define WEB_KEEPALIVE_MS   5000
-#define WEB_ITS_TO_SIZE    4096   /* client→web (HTTP requests from browser) */
-#define WEB_ITS_FROM_SIZE  16384  /* web→client (responses, forwarded streams) */
+#define WEB_ITS_TO_SIZE    CONFIG_SPANGAP_WEB_STREAM_RX  /* client→web (HTTP requests from browser) */
+#define WEB_ITS_FROM_SIZE  CONFIG_SPANGAP_WEB_STREAM_TX  /* web→client (responses, forwarded streams) */
 
 static TaskHandle_t webHandle = NULL;
 
@@ -223,9 +223,9 @@ static uint8_t* gzInflate(const uint8_t* gz, size_t gzLen, size_t cap, size_t* o
                    ((size_t)gz[gzLen - 2] << 16) | ((size_t)gz[gzLen - 1] << 24);
     if (isize == 0 || isize > cap) return nullptr;
 
-    uint8_t* out = (uint8_t*)heap_caps_malloc(isize, MALLOC_CAP_SPIRAM);
+    uint8_t* out = (uint8_t*)gp_alloc(isize);
     if (!out) return nullptr;
-    auto* d = (tinfl_decompressor*)heap_caps_malloc(sizeof(tinfl_decompressor), MALLOC_CAP_SPIRAM);
+    auto* d = (tinfl_decompressor*)gp_alloc(sizeof(tinfl_decompressor));
     if (!d) { heap_caps_free(out); return nullptr; }
     tinfl_init(d);
 
@@ -375,12 +375,12 @@ static char* generatePropfind(const std::string& urlPath, const char* fsPath,
     bool isDir = S_ISDIR(st.st_mode);
 
     struct entry_t { char name[80]; time_t mtime; uint32_t size; bool isDir; };
-    constexpr int MAX = 1024;
-    auto* entries = (entry_t*)heap_caps_malloc(MAX * sizeof(entry_t), MALLOC_CAP_SPIRAM);
+    constexpr int MAX = CONFIG_SPANGAP_FS_LIST_MAX;
+    auto* entries = (entry_t*)gp_alloc(MAX * sizeof(entry_t));
     int childCount = 0;
 
     if (isDir && depth > 0 && entries) {
-        auto* listing = (fs_listing_t*)heap_caps_malloc(MAX * sizeof(fs_listing_t), MALLOC_CAP_SPIRAM);
+        auto* listing = (fs_listing_t*)gp_alloc(MAX * sizeof(fs_listing_t));
         if (listing) {
             int n = fs_listdir(fsPath, listing, MAX);
             for (int i = 0; i < n && childCount < MAX; i++) {
@@ -396,7 +396,7 @@ static char* generatePropfind(const std::string& urlPath, const char* fsPath,
     }
 
     size_t bufSz = 512 + (1 + childCount) * 768;
-    char* buf = (char*)heap_caps_malloc(bufSz, MALLOC_CAP_SPIRAM);
+    char* buf = (char*)gp_alloc(bufSz);
     if (!buf) { free(entries); return nullptr; }
 
     int pos = 0;
@@ -463,11 +463,11 @@ static std::string urlToFsPath(const char* destUrl, const web_map_t* map) {
 
 static char* generateDirIndex(const std::string& urlDir, const char* fsDir, size_t* outLen) {
     struct entry_t { char name[80]; time_t mtime; uint32_t size; bool isDir; };
-    constexpr int MAX_ENTRIES = 1024;
-    auto* entries = (entry_t*)heap_caps_malloc(MAX_ENTRIES * sizeof(entry_t), MALLOC_CAP_SPIRAM);
+    constexpr int MAX_ENTRIES = CONFIG_SPANGAP_FS_LIST_MAX;
+    auto* entries = (entry_t*)gp_alloc(MAX_ENTRIES * sizeof(entry_t));
     if (!entries) return nullptr;
 
-    auto* listing = (fs_listing_t*)heap_caps_malloc(MAX_ENTRIES * sizeof(fs_listing_t), MALLOC_CAP_SPIRAM);
+    auto* listing = (fs_listing_t*)gp_alloc(MAX_ENTRIES * sizeof(fs_listing_t));
     if (!listing) { free(entries); return nullptr; }
     int n = fs_listdir(fsDir, listing, MAX_ENTRIES);
     if (n < 0) { heap_caps_free(listing); free(entries); return nullptr; }
@@ -488,7 +488,7 @@ static char* generateDirIndex(const std::string& urlDir, const char* fsDir, size
     });
 
     size_t bufSz = 512 + count * 512;
-    char* buf = (char*)heap_caps_malloc(bufSz, MALLOC_CAP_SPIRAM);
+    char* buf = (char*)gp_alloc(bufSz);
     if (!buf) { free(entries); return nullptr; }
 
     int pos = 0;
@@ -577,7 +577,11 @@ struct web_handle_t {
 };
 
 static web_handle_t* handles = nullptr;
-static int webMaxHandles = 8;
+static int webMaxHandles = CONFIG_SPANGAP_WEB_MAX_CONNECTIONS;
+/* Floor of s.web.max_connections: the Kconfig default when that is below two
+ * (a build sized for a single client), else two. */
+#define WEB_MIN_CONNECTIONS (CONFIG_SPANGAP_WEB_MAX_CONNECTIONS < 2 ? \
+                             CONFIG_SPANGAP_WEB_MAX_CONNECTIONS : 2)
 
 /* Release a generated-content buffer, but only if genBuf really is a heap
  * pointer. genBuf lives inside the heap-allocated handles[] array; a wild write
@@ -923,14 +927,14 @@ static FILE* openWithGzFallback(const char* path, bool tryGz, bool* gz) {
 #define WEB_FILE_INBOX_DEPTH 8
 
 /* Whole-file response (no Range, no streaming): read the open file fully into
- * PSRAM, inflate it if it's gzip-on-disk, optionally run an extension transform
+ * memory, inflate it if it's gzip-on-disk, optionally run an extension transform
  * (e.g. .md → HTML), and send the result uncompressed. Used for two cases:
  *   - a registered transform matches the extension, or
  *   - the file is .gz on disk but the client didn't send Accept-Encoding: gzip.
  * Closes fp. Returns true if a response (200, or a best-effort 500) was
  * delivered; false only if the socket write itself failed (caller disconnects). */
-#define WEB_WHOLE_MAX_IN   (512 * 1024)        /* raw read cap (PSRAM)        */
-#define WEB_WHOLE_MAX_OUT  (4 * 1024 * 1024)   /* inflate ISIZE cap (PSRAM)   */
+#define WEB_WHOLE_MAX_IN   CONFIG_SPANGAP_WEB_WHOLE_MAX_IN    /* raw read cap     */
+#define WEB_WHOLE_MAX_OUT  CONFIG_SPANGAP_WEB_WHOLE_MAX_OUT   /* inflate ISIZE cap */
 
 static bool serveWholeFile(web_file_req_t* req, FILE* fp, size_t fileSize,
                            bool gzipped, web_file_transform_t xform) {
@@ -940,7 +944,7 @@ static bool serveWholeFile(web_file_req_t* req, FILE* fp, size_t fileSize,
     bool freeBody = false, built = false;
 
     if (fileSize > 0 && fileSize <= WEB_WHOLE_MAX_IN &&
-        (raw = (uint8_t*)heap_caps_malloc(fileSize, MALLOC_CAP_SPIRAM)) &&
+        (raw = (uint8_t*)gp_alloc(fileSize)) &&
         fread(raw, 1, fileSize, fp) == fileSize) {
         if (gzipped) {
             plain = gzInflate(raw, fileSize, WEB_WHOLE_MAX_OUT, &plainLen);
@@ -1274,7 +1278,7 @@ static void serve200lock(int h, const std::string& path) {
         (unsigned)hash, xlen);
     injectAuthHeader(wh);
     wh.hdrSent = 0;
-    wh.genBuf = (uint8_t*)heap_caps_malloc(xlen, MALLOC_CAP_SPIRAM);
+    wh.genBuf = (uint8_t*)gp_alloc(xlen);
     if (wh.genBuf) { memcpy(wh.genBuf, xml, xlen); wh.genLen = xlen; }
     wh.bodyRemain = xlen;
     wh.wLen = wh.wSent = 0;
@@ -1602,7 +1606,7 @@ static void tryParseRequest(int h) {
                     "<D:getcontentlength>0</D:getcontentlength>"
                     "</D:prop><D:status>HTTP/1.1 200 OK</D:status>"
                     "</D:propstat></D:response></D:multistatus>\n", href.c_str());
-                wh.genBuf = (uint8_t*)heap_caps_malloc(xlen, MALLOC_CAP_SPIRAM);
+                wh.genBuf = (uint8_t*)gp_alloc(xlen);
                 if (wh.genBuf) { memcpy(wh.genBuf, xml, xlen); wh.genLen = xlen; }
                 wh.bodyRemain = xlen;
                 wh.hdrLen = snprintf(wh.hdr, sizeof(wh.hdr),
@@ -1830,8 +1834,9 @@ static bool trySendBody(int h) {
 extern "C" void authWebInit();
 
 static void webTaskFn(void* arg) {
-    webMaxHandles = storageGetInt("s.web.max_connections", 8);
-    if (webMaxHandles < 2) webMaxHandles = 2;
+    webMaxHandles = storageGetInt("s.web.max_connections",
+                                  CONFIG_SPANGAP_WEB_MAX_CONNECTIONS);
+    if (webMaxHandles < WEB_MIN_CONNECTIONS) webMaxHandles = WEB_MIN_CONNECTIONS;
     if (webMaxHandles > 16) webMaxHandles = 16;
     handles = new web_handle_t[webMaxHandles];
     for (int i = 0; i < webMaxHandles; i++) handles[i].itsHandle = -1;
@@ -2104,8 +2109,8 @@ void webMapAddIfAbsent(const char* url, const char* files,
 void webInit() {
     int v = storageGetInt("s.web.version", 0);
     if (v < WEB_VERSION) {
+        storageDefault("s.web.max_connections", CONFIG_SPANGAP_WEB_MAX_CONNECTIONS);
         storageDefaultTree("s.web", R"({
-            "max_connections": 8,
             "https_only": 1,
             "http_allowed": ["/.well-known"],
             "mime": [
@@ -2145,17 +2150,18 @@ void webInit() {
 #endif
 
     cliRegisterCmd("web", cmdWeb);
-    /* 8 KB (was 5 KB): the file worker now also runs extension transforms
-     * (e.g. viewer's markdown→HTML via MD4C) and gzip inflate inline; the
-     * decompressor state and large buffers are on the heap, but MD4C parsing
-     * wants a few KB of stack headroom over plain file streaming. */
-    spawnTask(webFileWorkerFn, "web_file", 8192, nullptr, 1, 1, STACK_DRAM);
+    /* The file worker also runs extension transforms (e.g. viewer's
+     * markdown→HTML via MD4C) and gzip inflate inline; the decompressor state
+     * and large buffers are on the heap, but MD4C parsing wants a few KB of
+     * stack headroom over plain file streaming. */
+    spawnTask(webFileWorkerFn, "web_file", CONFIG_SPANGAP_STACK_WEB_FILE,
+              nullptr, 1, 1, STACK_DRAM);
     /* Safe mode serves its backup/restore endpoint as an in-task handler, so
      * the archive walk — eight levels of recursion with std::string paths,
      * tdefl_compress and the tar writer under it — runs on THIS stack rather
      * than a worker's. 8 KB does not cover that. PSRAM stack, and the mode
      * lasts one boot, so the headroom costs nothing that matters. */
-    size_t webStack = spangapSafeMode() == SAFE_MODE_NONE ? 8192 : 20480;
+    size_t webStack = spangapSafeMode() == SAFE_MODE_NONE ? CONFIG_SPANGAP_STACK_WEB : 20480;
     webHandle = spawnTask(webTaskFn, "web", webStack, nullptr, 1, 1);
 }
 
@@ -2189,7 +2195,7 @@ char* webReadBody(int itsHandle, const char* hdr, int total,
     int contentLen = atoi(clStr);
     if (contentLen <= 0 || (size_t)contentLen > maxLen) return nullptr;
 
-    char* body = (char*)heap_caps_malloc(contentLen + 1, MALLOC_CAP_SPIRAM);
+    char* body = (char*)gp_alloc(contentLen + 1);
     if (!body) return nullptr;
 
     int pos = 0;

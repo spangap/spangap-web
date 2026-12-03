@@ -13,6 +13,7 @@
 #include "webrtc_sctp.h"
 #include "compat.h"    /* millis() — must share a clock with main loop's RTO check */
 #include "log.h"
+#include "mem.h"
 #include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -581,7 +582,7 @@ static int rexmitInsert(sctp_assoc_t* a, uint16_t streamId, uint32_t ppid,
     }
     if (slot < 0) return -1;  /* all slots full */
 
-    uint8_t* buf = (uint8_t*)heap_caps_malloc(dataLen, MALLOC_CAP_SPIRAM);
+    uint8_t* buf = (uint8_t*)gp_alloc(dataLen);
     if (!buf) return -1;
     memcpy(buf, data, dataLen);
 
@@ -644,8 +645,8 @@ static size_t buildDataFragment(sctp_assoc_t* a, uint32_t tsn, uint16_t streamId
  *  dc.send() larger than MAX_PAYLOAD (1400B) into multiple DATA chunks
  *  with B=1 on the first and E=1 on the last; ordered channels arrive in
  *  TSN order thanks to SCTP's cumulative TSN semantics. We accumulate
- *  into the channel's rxBuf and fire onData once E=1 lands. PSRAM,
- *  capped at MAX_MESSAGE per message (matches SDP max-message-size). */
+ *  into the channel's rxBuf and fire onData once E=1 lands. gp_alloc'd,
+ *  capped at SCTP_MAX_MESSAGE per message (matches SDP max-message-size). */
 static void processDataFragment(sctp_assoc_t* a, uint16_t streamId,
                                 uint32_t ppid, uint8_t flags,
                                 const uint8_t* data, size_t dataLen) {
@@ -668,15 +669,17 @@ static void processDataFragment(sctp_assoc_t* a, uint16_t streamId,
            ordered delivery, but defensive). */
         if (c->rxBuf) { heap_caps_free(c->rxBuf); c->rxBuf = nullptr; }
         c->rxCap = dataLen < 4096 ? 4096 : dataLen * 2;
-        c->rxBuf = (uint8_t*)heap_caps_malloc(c->rxCap, MALLOC_CAP_SPIRAM);
+        if (c->rxCap > SCTP_MAX_MESSAGE) c->rxCap = SCTP_MAX_MESSAGE;
+        c->rxBuf = (uint8_t*)gp_alloc(c->rxCap);
         c->rxLen = 0;
         c->rxPpid = ppid;
     }
     if (!c->rxBuf) return;  /* alloc failed or orphan continuation */
 
     /* Grow buffer if this fragment would overflow. Cap matches the SDP
-     * a=max-message-size we advertise (webrtc_task.cpp): 256 KB. */
-    constexpr size_t MAX_MESSAGE = 262144;
+     * a=max-message-size we advertise (webrtc_task.cpp); a peer that sends
+     * more anyway loses the message, not the association. */
+    constexpr size_t MAX_MESSAGE = SCTP_MAX_MESSAGE;
     if (c->rxLen + dataLen > c->rxCap) {
         size_t newCap = c->rxCap;
         while (newCap < c->rxLen + dataLen) newCap *= 2;
@@ -689,7 +692,7 @@ static void processDataFragment(sctp_assoc_t* a, uint16_t streamId,
             c->rxLen = c->rxCap = 0;
             return;
         }
-        uint8_t* nb = (uint8_t*)heap_caps_realloc(c->rxBuf, newCap, MALLOC_CAP_SPIRAM);
+        uint8_t* nb = (uint8_t*)gp_realloc(c->rxBuf, newCap);
         if (!nb) {
             heap_caps_free(c->rxBuf);
             c->rxBuf = nullptr;
@@ -746,7 +749,7 @@ static bool reorderInsert(sctp_assoc_t* a, uint32_t tsn, uint16_t streamId,
 
     uint8_t* buf = nullptr;
     if (dataLen > 0) {
-        buf = (uint8_t*)heap_caps_malloc(dataLen, MALLOC_CAP_SPIRAM);
+        buf = (uint8_t*)gp_alloc(dataLen);
         if (!buf) return false;
         memcpy(buf, data, dataLen);
     }
